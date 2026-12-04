@@ -133,6 +133,9 @@ class RouteCreate(BaseModel):
     typical_fare_ngn: Optional[int] = Field(None, ge=0, le=100000)
     notes: Optional[str] = None
     waypoints: list[WaypointCreate] = Field(default_factory=list, max_length=30)
+    # True = the same vehicle also goes back the same way. The backend then
+    # saves a second route: end -> same stops in reverse -> start.
+    also_return: bool = False
 
 
 class RouteOut(BaseModel):
@@ -150,6 +153,10 @@ class RouteOut(BaseModel):
     notes: Optional[str]
     created_at: datetime
     waypoints: list[WaypointOut] = []
+    # Only filled in when a route is created with also_return:
+    #   "none" | "created" | "already_exists"
+    return_route_id: Optional[UUID] = None
+    return_status: str = "none"
 
     model_config = {"from_attributes": True}
 
@@ -165,6 +172,35 @@ class RouteListItem(BaseModel):
     verification_count: int
 
     model_config = {"from_attributes": True}
+
+
+class AdminRouteListItem(RouteListItem):
+    """Admin list row: adds the moderation numbers and creation time."""
+    report_count: int
+    created_at: datetime
+
+
+class RouteDetailsUpdate(BaseModel):
+    """
+    Partial edit of a route's details. Only the fields you send are changed.
+    Send `"typical_fare_ngn": null` or `"notes": null` to clear them.
+    `vehicle_type` and `status` cannot be cleared.
+    """
+    vehicle_type: Optional[VehicleType] = None
+    typical_fare_ngn: Optional[int] = Field(None, ge=0, le=100000)
+    notes: Optional[str] = None
+    status: Optional[RouteStatus] = None
+
+
+class RouteStopsUpdate(BaseModel):
+    """
+    Replace a route's whole stop sequence: start -> (stops, in order) -> end.
+    Same shape as the stops part of RouteCreate. The backend keeps the start
+    and end as the first and last waypoints.
+    """
+    origin: LocationRef
+    destination: LocationRef
+    waypoints: list[WaypointCreate] = Field(default_factory=list, max_length=30)
 
 
 # ── Journey search schemas ─────────────────────────────────────────────────────

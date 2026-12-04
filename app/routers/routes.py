@@ -1,13 +1,20 @@
+import secrets
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
-from app.schemas.schemas import RouteCreate, RouteOut, RouteListItem, VerifyRouteRequest
+from app.schemas.schemas import (
+    RouteCreate, RouteOut, RouteListItem, VerifyRouteRequest,
+    AdminRouteListItem, RouteDetailsUpdate, RouteStopsUpdate,
+)
 from app.services import routes as route_service
 from app.services.locations import SubmissionError
 from app.services.auth import get_current_user
 from app.models.models import VehicleType, RouteStatus
 from geoalchemy2.shape import to_shape
+from app.config import get_settings
+
+settings = get_settings()
 
 router = APIRouter(prefix="/routes", tags=["routes"])
 
@@ -67,10 +74,13 @@ async def create_route(
     """
     contributor_id = None
     try:
-        route = await route_service.create_route(db, body, contributor_id=contributor_id, activate=True)
+        created = await route_service.create_route(db, body, contributor_id=contributor_id, activate=True)
     except SubmissionError as e:
         raise HTTPException(status_code=422, detail=str(e))
-    return RouteOut(**_serialize_route(route))
+    out = _serialize_route(created.route)
+    out["return_route_id"] = created.return_route_id
+    out["return_status"] = created.return_status
+    return RouteOut(**out)
 
 
 @router.get("/", response_model=list[RouteListItem])
@@ -124,6 +134,102 @@ async def verify_route(
     route = await route_service.verify_route(
         db, route_id, user_id, is_report=body.is_report, note=body.note
     )
+    if not route:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return RouteOut(**_serialize_route(route))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Admin: edit routes that already exist
+# Register in your app with:  app.include_router(<this module>.admin_router, prefix="/api/v1")
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def require_admin(x_admin_key: str | None = Header(default=None)):
+    """
+    TEMPORARY guard until real admin accounts exist.
+      - If ADMIN_API_KEY is set (add `admin_api_key: str = ""` to Settings and put it
+        in .env), the request must send it in the X-Admin-Key header.
+      - If it is NOT set, editing is open in development and refused everywhere else.
+    When login/roles are ready, replace the body of this one function with a
+    check on the current user's role. Nothing else here needs to change.
+    """
+    expected = getattr(settings, "admin_api_key", "") or ""
+    if expected:
+        if not x_admin_key or not secrets.compare_digest(x_admin_key.encode(), expected.encode()):
+            raise HTTPException(status_code=401, detail="Admin key required")
+        return
+    if settings.environment != "development":
+        raise HTTPException(status_code=403, detail="Route editing is disabled. Set ADMIN_API_KEY on the server.")
+
+
+admin_router = APIRouter(
+    prefix="/admin/routes",
+    tags=["admin"],
+    dependencies=[Depends(require_admin)],
+)
+
+
+@admin_router.get("/", response_model=list[AdminRouteListItem])
+async def admin_list_routes(
+    status: RouteStatus | None = Query(None, description="Leave empty for every status"),
+    vehicle_type: VehicleType | None = Query(None),
+    q: str | None = Query(None, max_length=100, description="Search start/end names"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    """All routes, any status, newest first."""
+    routes = await route_service.search_routes(
+        db, status=status, vehicle_type=vehicle_type, q=q, limit=limit, offset=offset,
+    )
+    return [
+        AdminRouteListItem(
+            id=r.id,
+            vehicle_type=r.vehicle_type,
+            status=r.status,
+            origin_name=r.origin_name,
+            destination_name=r.destination_name,
+            typical_fare_ngn=r.typical_fare_ngn,
+            verification_count=r.verification_count,
+            report_count=r.report_count,
+            created_at=r.created_at,
+        )
+        for r in routes
+    ]
+
+
+@admin_router.get("/{route_id}", response_model=RouteOut)
+async def admin_get_route(route_id: UUID, db: AsyncSession = Depends(get_db)):
+    route = await route_service.get_route(db, route_id)
+    if not route:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return RouteOut(**_serialize_route(route))
+
+
+@admin_router.patch("/{route_id}", response_model=RouteOut)
+async def admin_update_route(
+    route_id: UUID,
+    body: RouteDetailsUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Change vehicle type, fare, notes or status. Only the fields you send change."""
+    route = await route_service.update_route_details(db, route_id, body)
+    if not route:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return RouteOut(**_serialize_route(route))
+
+
+@admin_router.put("/{route_id}/stops", response_model=RouteOut)
+async def admin_replace_stops(
+    route_id: UUID,
+    body: RouteStopsUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Replace the whole stop sequence: start, stops in order, end."""
+    try:
+        route = await route_service.replace_route_stops(db, route_id, body)
+    except SubmissionError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     if not route:
         raise HTTPException(status_code=404, detail="Route not found")
     return RouteOut(**_serialize_route(route))
