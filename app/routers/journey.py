@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.schemas.schemas import JourneySearchRequest, JourneySearchResponse
-from app.services.routing import find_journeys
+from app.services.routing import find_journeys, debug_journey
  
 router = APIRouter(prefix="/journey", tags=["journey"])
  
@@ -35,7 +35,20 @@ async def search_journey(
         origin_name=body.origin_name or "Your location",
         destination_name=body.destination_name or "Destination",
     )
- 
+
+@router.post("/search/debug")
+async def search_journey_debug(
+    body: JourneySearchRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """TEMPORARY: explains why a search returns no options. Remove when done."""
+    return await debug_journey(
+        db,
+        origin_lat=body.origin_lat,
+        origin_lng=body.origin_lng,
+        destination_lat=body.destination_lat,
+        destination_lng=body.destination_lng,
+    )
  
 @router.get("/search", response_model=JourneySearchResponse)
 async def search_journey_get(

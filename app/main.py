@@ -27,6 +27,7 @@ app.include_router(journey.router, prefix="/api/v1")
 app.include_router(routes.router, prefix="/api/v1")
 app.include_router(users.router, prefix="/api/v1")
 app.include_router(locations.router, prefix="/api/v1")
+app.include_router(routes.admin_router, prefix="/api/v1")
  
  
 @app.get("/")

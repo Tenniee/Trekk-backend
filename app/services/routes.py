@@ -381,3 +381,8 @@ async def replace_route_stops(
 
     await db.commit()
     return await _reload_route(db, route_id)
+
+
+async def delete_route(db, route) -> None:
+    await db.delete(route)
+    await db.commit()

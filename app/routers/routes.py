@@ -233,3 +233,17 @@ async def admin_replace_stops(
     if not route:
         raise HTTPException(status_code=404, detail="Route not found")
     return RouteOut(**_serialize_route(route))
+
+@admin_router.delete("/{route_id}")
+async def admin_delete_route(route_id: UUID, db: AsyncSession = Depends(get_db)):
+    """Permanently delete a route that isn't live."""
+    route = await route_service.get_route(db, route_id)
+    if not route:
+        raise HTTPException(status_code=404, detail="Route not found")
+
+    current = getattr(route.status, "value", route.status)  # works for enum or string
+    if current == RouteStatus.active.value:
+        raise HTTPException(status_code=409, detail="Set this route to inactive before deleting it")
+
+    await route_service.delete_route(db, route)
+    return {"deleted": str(route_id)}

@@ -1,41 +1,61 @@
 """
 TrekkNG Routing Engine
 ======================
-Finds the best journey options between two coordinates by:
- 
-1. Finding all routes whose waypoints are near the origin (boarding candidates)
-2. Finding all routes whose waypoints are near the destination (alighting candidates)
-3. Matching single-leg journeys (same route covers both origin AND destination)
-4. Matching multi-leg journeys (two routes that share a transfer waypoint)
- 
-The 3 journey cases:
-  Case 1: Walk → Board → Ride → Alight at transfer → Walk → Board → Ride → Walk to dest
-  Case 2: Walk → Board → Ride → Arrive at destination terminus
-  Case 3: Walk → Board → Ride → Mid-route drop at zone → Walk to dest  ← most common
- 
-PostGIS does the heavy lifting:
-  ST_DWithin   — find waypoints within N meters of a point
-  ST_Distance  — exact distance between two points
-  ST_MakeLine  — build route line from ordered waypoints
+Finds journeys between two coordinates by chaining community routes.
+
+Think of the data as a graph:
+  - riding a route moves you FORWARD along its stops (one route = one direction)
+  - you can change routes where two stops are at the same Location, or a short walk apart
+
+The search is best-first (Dijkstra's idea): always extend the partial journey
+that has taken the least time so far, so finished journeys come out fastest first.
+
+So route A->B + route B->C + route C->D gives one journey A->D, with a walk
+between routes whenever the stops aren't in exactly the same place.
 """
- 
+
+import heapq
 import math
-from uuid import UUID
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import count
+
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import text, select
-from app.models.models import Route, Waypoint, VehicleType
+from sqlalchemy import text
+from app.models.models import VehicleType
 from app.schemas.schemas import (
     JourneyLeg, JourneyOption, JourneySearchResponse
 )
 from app.config import get_settings
- 
+
 settings = get_settings()
- 
+
 WALK_SPEED_MPS = 1.2          # ~4.3 km/h, realistic Lagos pedestrian speed
 AVG_VEHICLE_SPEED_MPS = 5.5   # ~20 km/h, accounting for Lagos traffic
-MIN_VERIFICATIONS = 3          # Route must have this many verifications to appear
- 
- 
+MAX_RIDES = 5                 # up to 4 transfers
+TRANSFER_RADIUS_M = 200       # how far someone will walk to change vehicles
+TRANSFER_WAIT_MIN = 3
+MAX_OPTIONS = 5
+VISITS_PER_STATE = 3          # keeps a few alternatives while stopping the search exploding
+MIN_WALK_LEG_M = 30           # shorter gaps are treated as "already there"
+
+
+@dataclass(frozen=True)
+class Ride:
+    """One vehicle: board at stops[board], get down at stops[alight]."""
+    stops: tuple          # all stops of the route, in order
+    board: int
+    alight: int
+
+    @property
+    def start(self) -> dict:
+        return self.stops[self.board]
+
+    @property
+    def end(self) -> dict:
+        return self.stops[self.alight]
+
+
 async def find_journeys(
     db: AsyncSession,
     origin_lat: float,
@@ -45,457 +65,285 @@ async def find_journeys(
     origin_name: str = "Your location",
     destination_name: str = "Destination",
 ) -> JourneySearchResponse:
- 
-    boarding_radius = settings.boarding_radius_m
-    walking_radius = settings.walking_radius_m
- 
-    # ── Step 1: Find candidate routes near origin ──────────────────────────────
-    # Get all active routes that have a waypoint within boarding_radius of origin
-    origin_routes = await _get_routes_near_point(
-        db, origin_lat, origin_lng, boarding_radius
+
+    routes = await _load_active_routes(db)
+    origin = (origin_lat, origin_lng)
+    destination = (destination_lat, destination_lng)
+
+    chains = _search(
+        routes, origin, destination,
+        settings.boarding_radius_m,
+        settings.walking_radius_m,
     )
- 
-    # ── Step 2: Find candidate routes near destination ─────────────────────────
-    dest_routes = await _get_routes_near_point(
-        db, destination_lat, destination_lng, walking_radius
-    )
- 
-    origin_route_ids = {r["route_id"] for r in origin_routes}
-    dest_route_ids = {r["route_id"] for r in dest_routes}
- 
-    options: list[JourneyOption] = []
- 
-    # ── Case 2 & 3: Single-leg journeys ───────────────────────────────────────
-    # Routes that appear in BOTH origin_routes and dest_routes
-    direct_route_ids = origin_route_ids & dest_route_ids
- 
-    for route_id in direct_route_ids:
-        board_info = next(r for r in origin_routes if r["route_id"] == route_id)
-        alight_info = next(r for r in dest_routes if r["route_id"] == route_id)
- 
-        # Make sure we board BEFORE we alight (correct direction of travel)
-        if board_info["sequence_order"] >= alight_info["sequence_order"]:
-            continue
- 
-        option = await _build_single_leg_journey(
-            db,
-            route_id=route_id,
-            origin_lat=origin_lat, origin_lng=origin_lng,
-            destination_lat=destination_lat, destination_lng=destination_lng,
-            origin_name=origin_name, destination_name=destination_name,
-            board_info=board_info,
-            alight_info=alight_info,
-        )
-        if option:
-            options.append(option)
- 
-    # ── Case 1: Multi-leg (transfer) journeys ─────────────────────────────────
-    # Find pairs of routes that share a transfer waypoint
-    transfer_options = await _find_transfer_journeys(
-        db,
-        origin_routes=origin_routes,
-        dest_routes=dest_routes,
-        origin_lat=origin_lat, origin_lng=origin_lng,
-        destination_lat=destination_lat, destination_lng=destination_lng,
-        origin_name=origin_name, destination_name=destination_name,
-    )
-    options.extend(transfer_options)
- 
-    # ── Sort and label ─────────────────────────────────────────────────────────
+    options = [_build_journey(rides, origin, destination, destination_name) for rides in chains]
     options.sort(key=lambda o: o.total_duration_min)
     _apply_labels(options)
- 
-    # Cap at 5 options to avoid overwhelming the user
+
     return JourneySearchResponse(
         origin_name=origin_name,
         destination_name=destination_name,
-        options=options[:5],
+        options=options,
     )
- 
- 
-async def _get_routes_near_point(
-    db: AsyncSession,
-    lat: float,
-    lng: float,
-    radius_m: int,
-) -> list[dict]:
-    """
-    Find all active routes that have a waypoint within radius_m of (lat, lng).
-    Returns dicts with route_id, waypoint info, and distance.
-    """
-    query = text("""
+
+
+# ── Data ───────────────────────────────────────────────────────────────────────
+
+async def _load_active_routes(db: AsyncSession) -> dict:
+    """{route_id: (stop, stop, ...)} for every active route, using one query."""
+    result = await db.execute(text("""
         SELECT
-            w.id              AS waypoint_id,
-            w.route_id        AS route_id,
-            w.name            AS waypoint_name,
-            w.sequence_order  AS sequence_order,
-            w.is_drop_zone    AS is_drop_zone,
-            w.is_boarding_point AS is_boarding_point,
-            w.zone_radius_m   AS zone_radius_m,
-            w.landmark_hint   AS landmark_hint,
-            ST_Y(w.geom::geometry) AS waypoint_lat,
-            ST_X(w.geom::geometry) AS waypoint_lng,
-            ST_Distance(
-                w.geom::geography,
-                ST_MakePoint(:lng, :lat)::geography
-            ) AS distance_m,
-            r.vehicle_type    AS vehicle_type,
-            r.typical_fare_ngn AS fare_ngn,
-            r.origin_name     AS route_origin,
-            r.destination_name AS route_destination
+            w.route_id, w.location_id, w.name, w.is_drop_zone,
+            w.is_boarding_point, w.landmark_hint,
+            ST_Y(w.geom::geometry) AS lat,
+            ST_X(w.geom::geometry) AS lng,
+            r.vehicle_type::text AS vehicle_type,
+            r.typical_fare_ngn   AS fare_ngn,
+            r.destination_name   AS route_destination
         FROM waypoints w
         JOIN routes r ON r.id = w.route_id
-        WHERE
-            r.status = 'active'
-            AND ST_DWithin(
-                w.geom::geography,
-                ST_MakePoint(:lng, :lat)::geography,
-                :radius
-            )
-        ORDER BY distance_m ASC
-    """)
- 
-    result = await db.execute(query, {"lat": lat, "lng": lng, "radius": radius_m})
-    rows = result.mappings().all()
-    return [dict(r) for r in rows]
- 
- 
-async def _build_single_leg_journey(
-    db: AsyncSession,
-    route_id: UUID,
-    origin_lat: float, origin_lng: float,
-    destination_lat: float, destination_lng: float,
-    origin_name: str, destination_name: str,
-    board_info: dict,
-    alight_info: dict,
-) -> JourneyOption | None:
+        WHERE r.status = 'active'
+        ORDER BY w.route_id, w.sequence_order
+    """))
+    routes = defaultdict(list)
+    for row in result.mappings().all():
+        routes[row["route_id"]].append(dict(row))
+    return {rid: _fix_termini(stops) for rid, stops in routes.items()}
+
+
+def _fix_termini(stops: list) -> tuple:
     """
-    Build a journey for Cases 2 and 3:
-    Walk to boarding point → Ride → (mid-route drop OR terminus) → Walk to dest
+    The first stop of a route is always somewhere you can board and the last is
+    always somewhere you can get down, even if nobody flagged those waypoints.
+    Without this, a route whose terminus isn't marked as a drop zone can never
+    be the end of a ride or be chained onto the next route.
     """
-    # Walk to boarding point
-    walk_to_board_m = int(board_info["distance_m"])
-    walk_to_board_min = _walk_duration(walk_to_board_m)
- 
-    # Ride distance — straight line between board and alight waypoints
-    ride_dist_m = _haversine(
-        board_info["waypoint_lat"], board_info["waypoint_lng"],
-        alight_info["waypoint_lat"], alight_info["waypoint_lng"],
+    if stops:
+        stops[0]["is_boarding_point"] = True
+        stops[-1]["is_drop_zone"] = True
+    return tuple(stops)
+
+
+def _distance(a: dict, b: dict) -> float:
+    return _haversine(a["lat"], a["lng"], b["lat"], b["lng"])
+
+
+def _build_transfer_index(routes: dict):
+    """
+    Returns a function: stop -> [(route_id, stop_index, walk_m)] you can change to.
+    Stops are bucketed into a coarse grid so we only compare neighbours.
+    Same-Location stops are always allowed, and their REAL walking distance is
+    used (so search cost matches what the user is shown).
+    """
+    cell = 0.003  # degrees, about 330 m: bigger than the transfer radius
+    grid, by_location = defaultdict(list), defaultdict(list)
+    for rid, stops in routes.items():
+        for i, s in enumerate(stops):
+            if not s["is_boarding_point"] or i == len(stops) - 1:
+                continue  # you can't start a ride here
+            grid[(math.floor(s["lat"] / cell), math.floor(s["lng"] / cell))].append((rid, i))
+            if s["location_id"] is not None:
+                by_location[s["location_id"]].append((rid, i))
+
+    cache = {}
+
+    def neighbours(stop: dict):
+        key = (stop["route_id"], stop["lat"], stop["lng"])
+        if key in cache:
+            return cache[key]
+        found = {}
+        if stop["location_id"] is not None:
+            for rid, i in by_location.get(stop["location_id"], []):
+                found[(rid, i)] = _distance(stop, routes[rid][i])
+        x, y = math.floor(stop["lat"] / cell), math.floor(stop["lng"] / cell)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for rid, i in grid.get((x + dx, y + dy), []):
+                    if (rid, i) in found:
+                        continue
+                    walk = _distance(stop, routes[rid][i])
+                    if walk <= TRANSFER_RADIUS_M:
+                        found[(rid, i)] = walk
+        result = [(rid, i, walk) for (rid, i), walk in found.items()]
+        cache[key] = result
+        return result
+
+    return neighbours
+
+
+# ── Search ─────────────────────────────────────────────────────────────────────
+
+def _search(routes: dict, origin: tuple, destination: tuple,
+            boarding_radius: float, walking_radius: float) -> list:
+    """Returns up to MAX_OPTIONS journeys, each a list of Ride, fastest first."""
+    neighbours = _build_transfer_index(routes)
+    tie = count()                    # stops heapq from ever comparing dicts
+    queue = []                       # (minutes, tie, finished, payload)
+
+    # Cumulative metres along each route, so ride distance is a subtraction
+    cumulative = {}
+    for rid, stops in routes.items():
+        acc, total = [0.0], 0.0
+        for a, b in zip(stops, stops[1:]):
+            total += _distance(a, b)
+            acc.append(total)
+        cumulative[rid] = acc
+
+    # Start: every place we can walk to and board
+    for rid, stops in routes.items():
+        for i, s in enumerate(stops[:-1]):
+            walk = _haversine(*origin, s["lat"], s["lng"])
+            if s["is_boarding_point"] and walk <= boarding_radius:
+                heapq.heappush(queue, (walk / WALK_SPEED_MPS / 60, next(tie), False, ([], rid, i)))
+
+    visits = defaultdict(int)
+    results, seen = [], []
+
+    while queue and len(results) < MAX_OPTIONS:
+        minutes, _, finished, payload = heapq.heappop(queue)
+
+        if finished:
+            used = {r.start["route_id"] for r in payload}
+            # Skip journeys that are just a faster one with extra vehicles added
+            if not any(earlier <= used for earlier in seen):
+                seen.append(used)
+                results.append(payload)
+            continue
+
+        rides, rid, board = payload
+        state = (rid, board, len(rides))
+        if visits[state] >= VISITS_PER_STATE:
+            continue
+        visits[state] += 1
+
+        stops = routes[rid]
+        cum = cumulative[rid]
+        used = {r.start["route_id"] for r in rides} | {rid}
+        for j in range(board + 1, len(stops)):       # forward only
+            stop = stops[j]
+            if not stop["is_drop_zone"]:
+                continue
+            ridden = cum[j] - cum[board]
+            chain = rides + [Ride(stops, board, j)]
+            arrived = minutes + ridden / AVG_VEHICLE_SPEED_MPS / 60
+
+            # Can we finish here?
+            walk = _haversine(stop["lat"], stop["lng"], *destination)
+            if walk <= walking_radius:
+                heapq.heappush(queue, (arrived + walk / WALK_SPEED_MPS / 60, next(tie), True, chain))
+
+            # Can we change to another route here? (same spot OR a short walk away)
+            if len(chain) < MAX_RIDES:
+                for next_rid, i, hop in neighbours(stop):
+                    if next_rid not in used:
+                        cost = arrived + TRANSFER_WAIT_MIN + hop / WALK_SPEED_MPS / 60
+                        heapq.heappush(queue, (cost, next(tie), False, (chain, next_rid, i)))
+
+    return results
+
+
+# ── Turning a chain of rides into legs ─────────────────────────────────────────
+
+def _walk_leg(frm: tuple, to: tuple, instruction: str) -> JourneyLeg:
+    metres = int(_haversine(*frm, *to))
+    minutes = _walk_duration(metres)
+    return JourneyLeg(
+        type="walk",
+        instruction=instruction,
+        sub=f"{metres}m · about {minutes} min",
+        distance_m=metres,
+        duration_min=minutes,
+        bearing=_bearing(*frm, *to),
+        waypoint_lat=to[0],
+        waypoint_lng=to[1],
     )
-    ride_min = max(2, int(ride_dist_m / AVG_VEHICLE_SPEED_MPS / 60))
- 
-    # Walk from alight point to destination
-    walk_from_alight_m = int(alight_info["distance_m"])
-    walk_from_alight_min = _walk_duration(walk_from_alight_m)
- 
-    total_min = walk_to_board_min + ride_min + walk_from_alight_min
-    fare = board_info.get("fare_ngn") or 0
- 
-    # Is this a mid-route drop? (alight waypoint is not the final destination)
-    is_mid_drop = not _is_near_terminus(alight_info)
-    vehicle = board_info["vehicle_type"]
- 
+
+
+def _build_journey(rides: list, origin: tuple, destination: tuple, destination_name: str) -> JourneyOption:
+    """
+    Total time is summed from exact (float) figures, the same ones the search
+    used, and rounded once at the end. Individual legs show rounded minutes.
+    """
     legs: list[JourneyLeg] = []
- 
-    # Leg 1: Walk to boarding point (if not already there)
-    if walk_to_board_m > 30:
+    total_min, total_fare = 0.0, 0
+    here = origin
+
+    for n, ride in enumerate(rides):
+        start, end = ride.start, ride.end
+        board_pt = (start["lat"], start["lng"])
+        end_pt = (end["lat"], end["lng"])
+
+        # Walk to the boarding stop (first ride) or to the next route's stop (transfer)
+        walk_m = _haversine(*here, *board_pt)
+        total_min += walk_m / WALK_SPEED_MPS / 60
+        if walk_m > MIN_WALK_LEG_M:
+            instruction = (f"Walk to {start['name']} to change vehicles" if n > 0
+                           else f"Walk to {start['name']}")
+            legs.append(_walk_leg(here, board_pt, instruction))
+
+        if n > 0:
+            total_min += TRANSFER_WAIT_MIN
+
+        path = ride.stops[ride.board:ride.alight + 1]
+        metres = sum(_distance(a, b) for a, b in zip(path, path[1:]))
+        ride_exact = metres / AVG_VEHICLE_SPEED_MPS / 60
+        ride_min = max(2, round(ride_exact))
+        fare = start["fare_ngn"] or 0
+        vehicle = start["vehicle_type"]
+        mid_drop = ride.alight < len(ride.stops) - 1
+        prefix = "Transfer: board" if n > 0 else "Board"
+
         legs.append(JourneyLeg(
-            type="walk",
-            instruction=f"Walk to {board_info['waypoint_name']}",
-            sub=f"{walk_to_board_m}m · about {walk_to_board_min} min",
-            distance_m=walk_to_board_m,
-            duration_min=walk_to_board_min,
-            bearing=_bearing(origin_lat, origin_lng, board_info["waypoint_lat"], board_info["waypoint_lng"]),
-            waypoint_lat=board_info["waypoint_lat"],
-            waypoint_lng=board_info["waypoint_lng"],
+            type="board",
+            instruction=f"{prefix} {vehicle.title()} at {start['name']}",
+            sub=start["landmark_hint"] or f"Going toward {start['route_destination']}",
+            vehicle_type=vehicle,
+            route_id=start["route_id"],
+            board_at=start["name"],
+            alight_at=end["name"],
+            fare_ngn=fare,
+            conductor_hint=_conductor_hint(vehicle, end["name"], mid_drop),
+            bearing=_bearing(*board_pt, *end_pt),
+            waypoint_lat=start["lat"],
+            waypoint_lng=start["lng"],
         ))
- 
-    # Leg 2: Board the vehicle
-    conductor_hint = _conductor_hint(vehicle, alight_info["waypoint_name"], is_mid_drop)
-    legs.append(JourneyLeg(
-        type="board",
-        instruction=f"Board {str(vehicle).title()} at {board_info['waypoint_name']}",
-        sub=board_info.get("landmark_hint") or f"Going toward {board_info['route_destination']}",
-        vehicle_type=vehicle,
-        route_id=route_id,
-        board_at=board_info["waypoint_name"],
-        alight_at=alight_info["waypoint_name"],
-        fare_ngn=fare,
-        conductor_hint=conductor_hint,
-        bearing=_bearing(
-            board_info["waypoint_lat"], board_info["waypoint_lng"],
-            alight_info["waypoint_lat"], alight_info["waypoint_lng"],
-        ),
-        waypoint_lat=board_info["waypoint_lat"],
-        waypoint_lng=board_info["waypoint_lng"],
-    ))
- 
-    # Leg 3: Ride
-    legs.append(JourneyLeg(
-        type="ride",
-        instruction="Riding — stay alert for your stop",
-        sub=f"Drop at {alight_info['waypoint_name']}",
-        duration_min=ride_min,
-        vehicle_type=vehicle,
-        is_mid_route_drop=is_mid_drop,
-        drop_zone_name=alight_info["waypoint_name"] if alight_info["is_drop_zone"] else None,
-        bearing=_bearing(
-            board_info["waypoint_lat"], board_info["waypoint_lng"],
-            alight_info["waypoint_lat"], alight_info["waypoint_lng"],
-        ),
-        waypoint_lat=alight_info["waypoint_lat"],
-        waypoint_lng=alight_info["waypoint_lng"],
-    ))
- 
-    # Leg 4: Walk from alight to destination
-    if walk_from_alight_m > 30:
         legs.append(JourneyLeg(
-            type="walk",
-            instruction=f"You've dropped — walk to {destination_name}",
-            sub=f"{walk_from_alight_m}m · about {walk_from_alight_min} min",
-            distance_m=walk_from_alight_m,
-            duration_min=walk_from_alight_min,
-            bearing=_bearing(
-                alight_info["waypoint_lat"], alight_info["waypoint_lng"],
-                destination_lat, destination_lng,
-            ),
-            waypoint_lat=destination_lat,
-            waypoint_lng=destination_lng,
+            type="ride",
+            instruction="Riding, watch for your stop",
+            sub=f"Drop at {end['name']}",
+            duration_min=ride_min,
+            vehicle_type=vehicle,
+            is_mid_route_drop=mid_drop,
+            drop_zone_name=end["name"],
+            bearing=_bearing(*board_pt, *end_pt),
+            waypoint_lat=end["lat"],
+            waypoint_lng=end["lng"],
         ))
- 
-    # Final leg
+        total_min += ride_exact
+        total_fare += fare
+        here = end_pt
+
+    final_walk_m = _haversine(*here, *destination)
+    total_min += final_walk_m / WALK_SPEED_MPS / 60
+    if final_walk_m > MIN_WALK_LEG_M:
+        legs.append(_walk_leg(here, destination, f"You've dropped, walk to {destination_name}"))
+
     legs.append(JourneyLeg(
         type="arrive",
         instruction=f"Arrived at {destination_name}",
-        waypoint_lat=destination_lat,
-        waypoint_lng=destination_lng,
+        waypoint_lat=destination[0],
+        waypoint_lng=destination[1],
     ))
- 
+
     return JourneyOption(
         legs=legs,
-        total_duration_min=total_min,
-        total_fare_ngn=fare,
-        transfers=0,
+        total_duration_min=max(1, round(total_min)),
+        total_fare_ngn=total_fare,
+        transfers=len(rides) - 1,
     )
- 
- 
-async def _find_transfer_journeys(
-    db: AsyncSession,
-    origin_routes: list[dict],
-    dest_routes: list[dict],
-    origin_lat: float, origin_lng: float,
-    destination_lat: float, destination_lng: float,
-    origin_name: str, destination_name: str,
-) -> list[JourneyOption]:
-    """
-    Case 1: Find two routes where:
-      - Route A has a waypoint near the origin
-      - Route B has a waypoint near the destination
-      - Route A and Route B share a waypoint (the transfer point)
- 
-    We find shared transfer points using PostGIS proximity —
-    two waypoints within 200m of each other count as a transfer.
-    """
-    options = []
-    origin_route_ids = {r["route_id"] for r in origin_routes}
-    dest_route_ids = {r["route_id"] for r in dest_routes}
- 
-    # Skip route pairs already covered by direct journeys
-    for o_route_id in origin_route_ids:
-        for d_route_id in dest_route_ids:
-            if o_route_id == d_route_id:
-                continue  # same route = direct journey, already handled
- 
-            transfer_point = await _find_transfer_point(db, o_route_id, d_route_id)
-            if not transfer_point:
-                continue
- 
-            board_info = next((r for r in origin_routes if r["route_id"] == o_route_id), None)
-            alight_info = next((r for r in dest_routes if r["route_id"] == d_route_id), None)
- 
-            if not board_info or not alight_info:
-                continue
- 
-            # Make sure sequence order is valid on both routes
-            if board_info["sequence_order"] >= transfer_point["seq_a"]:
-                continue
-            if transfer_point["seq_b"] >= alight_info["sequence_order"]:
-                continue
- 
-            option = await _build_transfer_journey(
-                db,
-                route_a_id=o_route_id, route_b_id=d_route_id,
-                origin_lat=origin_lat, origin_lng=origin_lng,
-                destination_lat=destination_lat, destination_lng=destination_lng,
-                origin_name=origin_name, destination_name=destination_name,
-                board_info=board_info,
-                transfer=transfer_point,
-                alight_info=alight_info,
-            )
-            if option:
-                options.append(option)
- 
-    return options
- 
- 
-async def _find_transfer_point(
-    db: AsyncSession,
-    route_a_id: UUID,
-    route_b_id: UUID,
-    proximity_m: int = 200,
-) -> dict | None:
-    """Find the closest pair of waypoints between two routes within proximity_m"""
-    query = text("""
-        SELECT
-            wa.name         AS name_a,
-            wb.name         AS name_b,
-            wa.sequence_order AS seq_a,
-            wb.sequence_order AS seq_b,
-            ST_Y(wa.geom::geometry) AS lat,
-            ST_X(wa.geom::geometry) AS lng,
-            ST_Distance(wa.geom::geography, wb.geom::geography) AS dist
-        FROM waypoints wa
-        JOIN waypoints wb ON wa.route_id != wb.route_id
-        WHERE
-            wa.route_id = :route_a
-            AND wb.route_id = :route_b
-            AND ST_DWithin(wa.geom::geography, wb.geom::geography, :proximity)
-        ORDER BY dist ASC
-        LIMIT 1
-    """)
- 
-    result = await db.execute(query, {
-        "route_a": route_a_id,
-        "route_b": route_b_id,
-        "proximity": proximity_m,
-    })
-    row = result.mappings().first()
-    return dict(row) if row else None
- 
- 
-async def _build_transfer_journey(
-    db: AsyncSession,
-    route_a_id: UUID, route_b_id: UUID,
-    origin_lat: float, origin_lng: float,
-    destination_lat: float, destination_lng: float,
-    origin_name: str, destination_name: str,
-    board_info: dict,
-    transfer: dict,
-    alight_info: dict,
-) -> JourneyOption | None:
-    walk_to_board_m = int(board_info["distance_m"])
-    ride_a_dist = _haversine(
-        board_info["waypoint_lat"], board_info["waypoint_lng"],
-        transfer["lat"], transfer["lng"],
-    )
-    ride_b_dist = _haversine(
-        transfer["lat"], transfer["lng"],
-        alight_info["waypoint_lat"], alight_info["waypoint_lng"],
-    )
-    walk_from_alight_m = int(alight_info["distance_m"])
- 
-    total_min = (
-        _walk_duration(walk_to_board_m)
-        + int(ride_a_dist / AVG_VEHICLE_SPEED_MPS / 60)
-        + 3  # transfer wait time
-        + int(ride_b_dist / AVG_VEHICLE_SPEED_MPS / 60)
-        + _walk_duration(walk_from_alight_m)
-    )
-    fare = (board_info.get("fare_ngn") or 0) + (alight_info.get("fare_ngn") or 0)
-    vehicle_a = board_info["vehicle_type"]
-    vehicle_b = alight_info["vehicle_type"]
- 
-    legs: list[JourneyLeg] = []
- 
-    if walk_to_board_m > 30:
-        legs.append(JourneyLeg(
-            type="walk",
-            instruction=f"Walk to {board_info['waypoint_name']}",
-            sub=f"{walk_to_board_m}m",
-            distance_m=walk_to_board_m,
-            bearing=_bearing(origin_lat, origin_lng, board_info["waypoint_lat"], board_info["waypoint_lng"]),
-            waypoint_lat=board_info["waypoint_lat"],
-            waypoint_lng=board_info["waypoint_lng"],
-        ))
- 
-    legs.append(JourneyLeg(
-        type="board",
-        instruction=f"Board {str(vehicle_a).title()} at {board_info['waypoint_name']}",
-        sub=f"Ride to {transfer['name_a']}",
-        vehicle_type=vehicle_a,
-        route_id=route_a_id,
-        board_at=board_info["waypoint_name"],
-        alight_at=transfer["name_a"],
-        fare_ngn=board_info.get("fare_ngn") or 0,
-        conductor_hint=_conductor_hint(vehicle_a, transfer["name_a"], True),
-        waypoint_lat=board_info["waypoint_lat"],
-        waypoint_lng=board_info["waypoint_lng"],
-    ))
- 
-    legs.append(JourneyLeg(
-        type="ride",
-        instruction=f"Riding to transfer at {transfer['name_a']}",
-        duration_min=int(ride_a_dist / AVG_VEHICLE_SPEED_MPS / 60),
-        vehicle_type=vehicle_a,
-        waypoint_lat=transfer["lat"],
-        waypoint_lng=transfer["lng"],
-    ))
- 
-    legs.append(JourneyLeg(
-        type="board",
-        instruction=f"Transfer — board {str(vehicle_b).title()} at {transfer['name_b']}",
-        sub=f"Going toward {alight_info['waypoint_name']}",
-        vehicle_type=vehicle_b,
-        route_id=route_b_id,
-        board_at=transfer["name_b"],
-        alight_at=alight_info["waypoint_name"],
-        fare_ngn=alight_info.get("fare_ngn") or 0,
-        conductor_hint=_conductor_hint(vehicle_b, alight_info["waypoint_name"], False),
-        waypoint_lat=transfer["lat"],
-        waypoint_lng=transfer["lng"],
-    ))
- 
-    legs.append(JourneyLeg(
-        type="ride",
-        instruction="Riding — watch for your stop",
-        sub=f"Drop at {alight_info['waypoint_name']}",
-        duration_min=int(ride_b_dist / AVG_VEHICLE_SPEED_MPS / 60),
-        vehicle_type=vehicle_b,
-        waypoint_lat=alight_info["waypoint_lat"],
-        waypoint_lng=alight_info["waypoint_lng"],
-    ))
- 
-    if walk_from_alight_m > 30:
-        legs.append(JourneyLeg(
-            type="walk",
-            instruction=f"Walk to {destination_name}",
-            sub=f"{walk_from_alight_m}m",
-            distance_m=walk_from_alight_m,
-            bearing=_bearing(
-                alight_info["waypoint_lat"], alight_info["waypoint_lng"],
-                destination_lat, destination_lng,
-            ),
-            waypoint_lat=destination_lat,
-            waypoint_lng=destination_lng,
-        ))
- 
-    legs.append(JourneyLeg(
-        type="arrive",
-        instruction=f"Arrived at {destination_name}",
-        waypoint_lat=destination_lat,
-        waypoint_lng=destination_lng,
-    ))
- 
-    return JourneyOption(
-        legs=legs,
-        total_duration_min=total_min,
-        total_fare_ngn=fare,
-        transfers=1,
-    )
- 
- 
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
- 
+
 def _haversine(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Straight-line distance in meters between two GPS coordinates"""
     R = 6_371_000
@@ -504,8 +352,8 @@ def _haversine(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     Δλ = math.radians(lng2 - lng1)
     a = math.sin(Δφ / 2) ** 2 + math.cos(φ1) * math.cos(φ2) * math.sin(Δλ / 2) ** 2
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
- 
- 
+
+
 def _bearing(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Compass bearing in degrees from point 1 to point 2"""
     φ1, φ2 = math.radians(lat1), math.radians(lat2)
@@ -513,29 +361,28 @@ def _bearing(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     x = math.sin(Δλ) * math.cos(φ2)
     y = math.cos(φ1) * math.sin(φ2) - math.sin(φ1) * math.cos(φ2) * math.cos(Δλ)
     return (math.degrees(math.atan2(x, y)) + 360) % 360
- 
- 
+
+
 def _walk_duration(distance_m: float) -> int:
     return max(1, int(distance_m / WALK_SPEED_MPS / 60))
- 
- 
-def _is_near_terminus(alight_info: dict) -> bool:
-    """Heuristic: if the alighting sequence order is the last known stop, it's a terminus"""
-    # In a full implementation, compare against max(sequence_order) for the route
-    return False  # Conservative — always treat as potential mid-drop
- 
- 
+
+
+def _vehicle_is(vehicle, member) -> bool:
+    """vehicle arrives from SQL as text; works whether VehicleType is a str Enum or a plain Enum."""
+    return str(vehicle).lower() == str(getattr(member, "value", member)).lower()
+
+
 def _conductor_hint(vehicle: str, stop_name: str, is_mid_drop: bool) -> str:
     """Generate what to say to the driver/conductor"""
-    if vehicle == VehicleType.okada:
+    if _vehicle_is(vehicle, VehicleType.okada):
         return f'Tell rider: "{stop_name}"'
-    if vehicle == VehicleType.keke:
+    if _vehicle_is(vehicle, VehicleType.keke):
         return f'Tell driver: "{stop_name}"'
     if is_mid_drop:
-        return f'Tell conductor: "{stop_name}" — you\'re dropping before the terminus'
+        return f'Tell conductor: "{stop_name}", you\'re dropping before the terminus'
     return f'Tell conductor: "{stop_name}"'
- 
- 
+
+
 def _apply_labels(options: list[JourneyOption]) -> None:
     """Tag fastest, cheapest, fewest transfers"""
     if not options:
@@ -547,3 +394,78 @@ def _apply_labels(options: list[JourneyOption]) -> None:
     no_transfer = [o for o in options if o.transfers == 0]
     if no_transfer and no_transfer[0] != options[0]:
         no_transfer[0].label = "Direct"
+
+
+# ── Diagnostics ────────────────────────────────────────────────────────────────
+
+async def debug_journey(
+    db: AsyncSession,
+    origin_lat: float, origin_lng: float,
+    destination_lat: float, destination_lng: float,
+) -> dict:
+    """Call this with the same coordinates as a search that returned no options."""
+    routes = await _load_active_routes(db)
+    active = await db.execute(text(
+        "SELECT r.id, r.origin_name, r.destination_name, COUNT(w.id) AS n "
+        "FROM routes r LEFT JOIN waypoints w ON w.route_id = r.id "
+        "WHERE r.status = 'active' GROUP BY r.id, r.origin_name, r.destination_name"))
+    no_waypoints = [
+        f"{row['origin_name']} -> {row['destination_name']} ({row['id']})"
+        for row in active.mappings().all() if row["n"] == 0
+    ]
+    report = _diagnose(
+        routes, (origin_lat, origin_lng), (destination_lat, destination_lng),
+        settings.boarding_radius_m, settings.walking_radius_m,
+    )
+    report["active_routes_with_NO_waypoints"] = no_waypoints
+    return report
+
+
+def _diagnose(routes: dict, origin: tuple, destination: tuple,
+              boarding_radius: float, walking_radius: float) -> dict:
+    def nearest(point, flag, n=5):
+        rows = []
+        for rid, stops in routes.items():
+            for i, s in enumerate(stops):
+                rows.append((round(_haversine(*point, s["lat"], s["lng"])), str(rid)[:8], i, s["name"], s[flag]))
+        rows.sort()
+        return [
+            {"metres": m, "route": r, "stop_index": i, "name": nm, flag: ok}
+            for m, r, i, nm, ok in rows[:n]
+        ]
+
+    # Closest usable hand-off between every ordered pair of routes
+    links = []
+    for ra, sa in routes.items():
+        for rb, sb in routes.items():
+            if ra == rb:
+                continue
+            best = None
+            for i, a in enumerate(sa):
+                if i == 0 or not a["is_drop_zone"]:
+                    continue
+                for k, b in enumerate(sb[:-1]):
+                    if not b["is_boarding_point"]:
+                        continue
+                    same_loc = a["location_id"] is not None and a["location_id"] == b["location_id"]
+                    d = _distance(a, b)
+                    if best is None or d < best[0]:
+                        best = (d, a["name"], b["name"], same_loc)
+            if best and (best[0] <= 2000 or best[3]):
+                links.append({
+                    "from_route": str(ra)[:8], "to_route": str(rb)[:8],
+                    "get_down_at": best[1], "board_at": best[2],
+                    "metres_apart": round(best[0]),
+                    "same_location_id": best[3],
+                    "will_link": best[3] or best[0] <= TRANSFER_RADIUS_M,
+                })
+    links.sort(key=lambda l: l["metres_apart"])
+
+    return {
+        "settings": {"boarding_radius_m": boarding_radius, "walking_radius_m": walking_radius,
+                     "transfer_radius_m": TRANSFER_RADIUS_M},
+        "routes_loaded": {str(rid)[:8]: len(stops) for rid, stops in routes.items()},
+        "nearest_boarding_stops_to_origin (need metres <= boarding_radius)": nearest(origin, "is_boarding_point"),
+        "nearest_drop_stops_to_destination (need metres <= walking_radius)": nearest(destination, "is_drop_zone"),
+        "route_to_route_links": links,
+    }
