@@ -42,7 +42,7 @@ MIN_WALK_LEG_M = 30           # shorter gaps are treated as "already there"
 
 # If nothing is found within the normal radii we try again with these, and tell
 # the passenger it is a longer walk, rather than answering "no route".
-EXTENDED_BOARDING_M = 800
+EXTENDED_BOARDING_M = 1200
 EXTENDED_WALKING_M = 1500
 LONG_WALK_M = 500             # a single walk longer than this gets a warning
 
