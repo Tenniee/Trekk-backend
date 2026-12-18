@@ -180,6 +180,24 @@ class AdminRouteListItem(RouteListItem):
     created_at: datetime
 
 
+class RouteDeleteRequest(BaseModel):
+    ids: list[UUID] = Field(..., min_length=1, max_length=200)
+
+
+class RoutesDeleted(BaseModel):
+    deleted: int
+    skipped: int = 0       # routes left alone because they are still active
+
+
+class ReverseRouteInfo(BaseModel):
+    """The way back for a route: the route going the opposite direction (if any)."""
+    exists: bool
+    route_id: Optional[UUID] = None
+    origin_name: Optional[str] = None
+    destination_name: Optional[str] = None
+    status: Optional[RouteStatus] = None
+
+
 class RouteDetailsUpdate(BaseModel):
     """
     Partial edit of a route's details. Only the fields you send are changed.
@@ -233,6 +251,8 @@ class JourneyLeg(BaseModel):
     alight_at: Optional[str] = None    # Name of alighting stop/zone
     fare_ngn: Optional[int] = None
     conductor_hint: Optional[str] = None  # What to tell the driver
+    stop_id: Optional[UUID] = None     # ride legs: the stop where you get down (report it via /drops)
+    landmark: Optional[str] = None     # Well-known place near this stop (from Google, saved once)
 
     # For drop zone legs (Case 3)
     is_mid_route_drop: bool = False
@@ -251,6 +271,7 @@ class JourneyOption(BaseModel):
     total_fare_ngn: int
     transfers: int                      # Number of vehicle changes
     label: Optional[str] = None        # e.g. "Fastest", "Cheapest"
+    warning: Optional[str] = None      # e.g. "Longer walk than usual: about 9 min"
 
 
 class JourneySearchResponse(BaseModel):

@@ -36,18 +36,11 @@ async def search_journey(
         destination_name=body.destination_name or "Destination",
     )
 
-@router.post("/search/debug")
-async def search_journey_debug(
-    body: JourneySearchRequest,
-    db: AsyncSession = Depends(get_db),
-):
-    """TEMPORARY: explains why a search returns no options. Remove when done."""
+@router.post("/debug")
+async def debug(body: JourneySearchRequest, db: AsyncSession = Depends(get_db)):
     return await debug_journey(
-        db,
-        origin_lat=body.origin_lat,
-        origin_lng=body.origin_lng,
-        destination_lat=body.destination_lat,
-        destination_lng=body.destination_lng,
+        db, body.origin_lat, body.origin_lng,
+        body.destination_lat, body.destination_lng,
     )
  
 @router.get("/search", response_model=JourneySearchResponse)

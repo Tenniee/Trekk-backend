@@ -1,8 +1,9 @@
 from dataclasses import dataclass
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func, or_, text
+from sqlalchemy import select, update, delete, func, or_, text
 from sqlalchemy.orm import selectinload
+from geoalchemy2.shape import to_shape
 from app.models.models import Route, Waypoint, RouteVerification, User, RouteStatus
 from app.schemas.schemas import RouteCreate, RouteDetailsUpdate, RouteStopsUpdate, LocationRef, WaypointCreate
 from app.services.locations import (
@@ -383,6 +384,143 @@ async def replace_route_stops(
     return await _reload_route(db, route_id)
 
 
-async def delete_route(db, route) -> None:
-    await db.delete(route)
+async def delete_routes(db: AsyncSession, route_ids: list[UUID]) -> int:
+    """
+    Permanently delete routes and everything attached to them (stops and
+    verifications). Active routes are never deleted here: switch them to inactive
+    first. Places stay in the shared location list on purpose: other routes may
+    use them. Returns how many routes were deleted.
+    """
+    if not route_ids:
+        return 0
+    rows = await db.execute(
+        select(Route.id).where(Route.id.in_(route_ids), Route.status != RouteStatus.active)
+    )
+    deletable = [r[0] for r in rows.all()]
+    if not deletable:
+        return 0
+    # Children first, so this works whether or not the database cascades.
+    await db.execute(delete(RouteVerification).where(RouteVerification.route_id.in_(deletable)))
+    await db.execute(delete(Waypoint).where(Waypoint.route_id.in_(deletable)))
+    result = await db.execute(delete(Route).where(Route.id.in_(deletable)))
     await db.commit()
+    return result.rowcount or 0
+
+
+async def delete_route(db: AsyncSession, route: Route) -> int:
+    """Delete one route (the caller checks it isn't active)."""
+    return await delete_routes(db, [route.id])
+
+
+# ── The way back ───────────────────────────────────────────────────────────────
+# A route is one direction. Its "way back" is the route going the other way:
+# same vehicle, starting where this one ends and ending where this one starts.
+
+def _ref_from_waypoint(wp: Waypoint) -> dict:
+    pt = to_shape(wp.geom)
+    return {
+        "location_id": wp.location_id,
+        "name": wp.name,
+        "lat": pt.y,
+        "lng": pt.x,
+    }
+
+
+def _reversed_stops(route: Route) -> tuple[LocationRef, LocationRef, list[WaypointCreate]]:
+    """This route's saved stops, turned round: (new start, new end, stops in between)."""
+    wps = sorted(route.waypoints, key=lambda w: w.sequence_order)
+    if len(wps) >= 2:
+        start = LocationRef(**_ref_from_waypoint(wps[-1]))
+        end = LocationRef(**_ref_from_waypoint(wps[0]))
+        middle = [
+            WaypointCreate(
+                **_ref_from_waypoint(w),
+                is_boarding_point=w.is_boarding_point,
+                is_drop_zone=w.is_drop_zone,
+                zone_radius_m=w.zone_radius_m or 100,
+                landmark_hint=w.landmark_hint,
+            )
+            for w in reversed(wps[1:-1])
+        ]
+        return start, end, middle
+
+    # Older route with no stored stops: use its start and end points
+    o, d = to_shape(route.origin_geom), to_shape(route.destination_geom)
+    start = LocationRef(name=route.destination_name, lat=d.y, lng=d.x)
+    end = LocationRef(name=route.origin_name, lat=o.y, lng=o.x)
+    return start, end, []
+
+
+async def find_reverse_route(db: AsyncSession, route: Route) -> Route | None:
+    """The route going the other way, matched on the first and last stop and the
+    vehicle. Prefers one that is switched on."""
+    wps = sorted(route.waypoints, key=lambda w: w.sequence_order)
+    if len(wps) < 2 or wps[0].location_id is None or wps[-1].location_id is None:
+        return None
+    row = (await db.execute(
+        text("""
+            SELECT r.id FROM routes r
+            WHERE r.id <> :self
+              AND r.vehicle_type::text = :vehicle
+              AND (SELECT w.location_id FROM waypoints w
+                    WHERE w.route_id = r.id ORDER BY w.sequence_order ASC LIMIT 1) = :from_loc
+              AND (SELECT w.location_id FROM waypoints w
+                    WHERE w.route_id = r.id ORDER BY w.sequence_order DESC LIMIT 1) = :to_loc
+            ORDER BY (r.status::text = 'inactive'), r.created_at DESC
+            LIMIT 1
+        """),
+        {
+            "self": route.id,
+            "vehicle": getattr(route.vehicle_type, "value", route.vehicle_type),
+            "from_loc": wps[-1].location_id,
+            "to_loc": wps[0].location_id,
+        },
+    )).first()
+    return await get_route(db, row[0]) if row else None
+
+
+async def create_reverse_route(db: AsyncSession, route_id: UUID) -> tuple[Route | None, bool]:
+    """
+    Make the way back from this route's saved stops, turned round.
+    Returns (the way back, created). created=False means it already existed.
+    The copy is live if this route is live, otherwise pending.
+    """
+    route = await get_route(db, route_id)
+    if not route:
+        return None, False
+    existing = await find_reverse_route(db, route)
+    if existing:
+        return existing, False
+
+    start, end, middle = _reversed_stops(route)
+    data = RouteCreate(
+        vehicle_type=route.vehicle_type,
+        origin=start,
+        destination=end,
+        typical_fare_ngn=route.typical_fare_ngn,
+        notes=route.notes,
+        waypoints=middle,
+    )
+    is_live = getattr(route.status, "value", route.status) == RouteStatus.active.value
+    new_route, _, _ = await _add_route(db, data, None, activate=is_live)
+    new_id = new_route.id
+    await db.commit()
+    return await _reload_route(db, new_id), True
+
+
+async def sync_reverse_route(db: AsyncSession, route_id: UUID) -> Route | None:
+    """
+    Overwrite the way back's stops with this route's stops, turned round.
+    Its vehicle, fare, notes and status are left alone.
+    Raises SubmissionError if there is no way back yet.
+    """
+    route = await get_route(db, route_id)
+    if not route:
+        return None
+    back = await find_reverse_route(db, route)
+    if not back:
+        raise SubmissionError("There is no way back for this route yet. Create it first")
+    start, end, middle = _reversed_stops(route)
+    return await replace_route_stops(
+        db, back.id, RouteStopsUpdate(origin=start, destination=end, waypoints=middle),
+    )

@@ -27,6 +27,7 @@ from app.schemas.schemas import (
     JourneyLeg, JourneyOption, JourneySearchResponse
 )
 from app.config import get_settings
+from app.services.landmarks import fill_landmarks
 
 settings = get_settings()
 
@@ -38,6 +39,12 @@ TRANSFER_WAIT_MIN = 3
 MAX_OPTIONS = 5
 VISITS_PER_STATE = 3          # keeps a few alternatives while stopping the search exploding
 MIN_WALK_LEG_M = 30           # shorter gaps are treated as "already there"
+
+# If nothing is found within the normal radii we try again with these, and tell
+# the passenger it is a longer walk, rather than answering "no route".
+EXTENDED_BOARDING_M = 800
+EXTENDED_WALKING_M = 1500
+LONG_WALK_M = 500             # a single walk longer than this gets a warning
 
 
 @dataclass(frozen=True)
@@ -75,9 +82,19 @@ async def find_journeys(
         settings.boarding_radius_m,
         settings.walking_radius_m,
     )
+    if not chains:
+        chains = _search(
+            routes, origin, destination,
+            max(settings.boarding_radius_m, EXTENDED_BOARDING_M),
+            max(settings.walking_radius_m, EXTENDED_WALKING_M),
+        )
+
+    await _add_landmarks(db, chains)
     options = [_build_journey(rides, origin, destination, destination_name) for rides in chains]
     options.sort(key=lambda o: o.total_duration_min)
     _apply_labels(options)
+    for o in options:
+        _apply_warning(o)
 
     return JourneySearchResponse(
         origin_name=origin_name,
@@ -86,21 +103,41 @@ async def find_journeys(
     )
 
 
+async def _add_landmarks(db: AsyncSession, chains: list) -> None:
+    """Fill in a nearby landmark for every stop the passenger will see. Never fails the search."""
+    try:
+        stops = []
+        for rides in chains:
+            for ride in rides:
+                stops.extend([ride.start, ride.end])
+        await fill_landmarks(db, stops)
+    except Exception:
+        await db.rollback()
+
+
+def _landmark(stop: dict):
+    return stop.get("landmark") or None      # "" means "checked, nothing found"
+
+
 # ── Data ───────────────────────────────────────────────────────────────────────
 
 async def _load_active_routes(db: AsyncSession) -> dict:
     """{route_id: (stop, stop, ...)} for every active route, using one query."""
     result = await db.execute(text("""
         SELECT
+            w.id AS waypoint_id,
             w.route_id, w.location_id, w.name, w.is_drop_zone,
             w.is_boarding_point, w.landmark_hint,
-            ST_Y(w.geom::geometry) AS lat,
-            ST_X(w.geom::geometry) AS lng,
+            l.landmark_description AS landmark,
+            -- the position learned from passengers wins over the original pin
+            ST_Y(COALESCE(w.observed_geom, w.geom)::geometry) AS lat,
+            ST_X(COALESCE(w.observed_geom, w.geom)::geometry) AS lng,
             r.vehicle_type::text AS vehicle_type,
             r.typical_fare_ngn   AS fare_ngn,
             r.destination_name   AS route_destination
         FROM waypoints w
         JOIN routes r ON r.id = w.route_id
+        LEFT JOIN locations l ON l.id = w.location_id
         WHERE r.status = 'active'
         ORDER BY w.route_id, w.sequence_order
     """))
@@ -243,19 +280,46 @@ def _search(routes: dict, origin: tuple, destination: tuple,
 
 # ── Turning a chain of rides into legs ─────────────────────────────────────────
 
-def _walk_leg(frm: tuple, to: tuple, instruction: str) -> JourneyLeg:
+_COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
+
+
+def _compass_word(bearing: float) -> str:
+    return _COMPASS[int((bearing + 22.5) // 45) % 8]
+
+
+def _nice_metres(m: int) -> int:
+    """Walking distances read better rounded: 123 -> 120, 87 -> 90."""
+    return m if m < 30 else int(round(m / 10) * 10)
+
+
+def _walk_leg(frm: tuple, to: tuple, target: str, landmark: str | None = None,
+              change_vehicles: bool = False) -> JourneyLeg:
     metres = int(_haversine(*frm, *to))
     minutes = _walk_duration(metres)
+    bearing = _bearing(*frm, *to)
+    lead = "Change vehicles: walk" if change_vehicles else "Walk"
+    sub = f"About {minutes} min"
+    if landmark:
+        sub += f" · look out for {landmark}"
     return JourneyLeg(
         type="walk",
-        instruction=instruction,
-        sub=f"{metres}m · about {minutes} min",
+        instruction=f"{lead} {_nice_metres(metres)}m {_compass_word(bearing)} to {target}",
+        sub=sub,
         distance_m=metres,
         duration_min=minutes,
-        bearing=_bearing(*frm, *to),
+        landmark=landmark,
+        bearing=bearing,
         waypoint_lat=to[0],
         waypoint_lng=to[1],
     )
+
+
+def _apply_warning(option: JourneyOption) -> None:
+    walks = [l for l in option.legs if l.type == "walk" and (l.distance_m or 0) > LONG_WALK_M]
+    if walks:
+        longest = max(walks, key=lambda l: l.distance_m)
+        option.warning = (f"Longer walk than usual: about {longest.duration_min} min "
+                          f"({_nice_metres(longest.distance_m)}m) on foot.")
 
 
 def _build_journey(rides: list, origin: tuple, destination: tuple, destination_name: str) -> JourneyOption:
@@ -276,9 +340,8 @@ def _build_journey(rides: list, origin: tuple, destination: tuple, destination_n
         walk_m = _haversine(*here, *board_pt)
         total_min += walk_m / WALK_SPEED_MPS / 60
         if walk_m > MIN_WALK_LEG_M:
-            instruction = (f"Walk to {start['name']} to change vehicles" if n > 0
-                           else f"Walk to {start['name']}")
-            legs.append(_walk_leg(here, board_pt, instruction))
+            legs.append(_walk_leg(here, board_pt, start["name"], _landmark(start),
+                                  change_vehicles=n > 0))
 
         if n > 0:
             total_min += TRANSFER_WAIT_MIN
@@ -295,7 +358,10 @@ def _build_journey(rides: list, origin: tuple, destination: tuple, destination_n
         legs.append(JourneyLeg(
             type="board",
             instruction=f"{prefix} {vehicle.title()} at {start['name']}",
-            sub=start["landmark_hint"] or f"Going toward {start['route_destination']}",
+            sub=(start["landmark_hint"]
+                 or (f"Near {_landmark(start)}" if _landmark(start) else None)
+                 or f"Going toward {start['route_destination']}"),
+            landmark=_landmark(start),
             vehicle_type=vehicle,
             route_id=start["route_id"],
             board_at=start["name"],
@@ -309,10 +375,13 @@ def _build_journey(rides: list, origin: tuple, destination: tuple, destination_n
         legs.append(JourneyLeg(
             type="ride",
             instruction="Riding, watch for your stop",
-            sub=f"Drop at {end['name']}",
+            sub=f"Drop at {end['name']}" + (f", near {_landmark(end)}" if _landmark(end) else ""),
+            distance_m=int(metres),
+            landmark=_landmark(end),
             duration_min=ride_min,
             vehicle_type=vehicle,
             is_mid_route_drop=mid_drop,
+            stop_id=end.get("waypoint_id"),
             drop_zone_name=end["name"],
             bearing=_bearing(*board_pt, *end_pt),
             waypoint_lat=end["lat"],
@@ -325,7 +394,7 @@ def _build_journey(rides: list, origin: tuple, destination: tuple, destination_n
     final_walk_m = _haversine(*here, *destination)
     total_min += final_walk_m / WALK_SPEED_MPS / 60
     if final_walk_m > MIN_WALK_LEG_M:
-        legs.append(_walk_leg(here, destination, f"You've dropped, walk to {destination_name}"))
+        legs.append(_walk_leg(here, destination, destination_name))
 
     legs.append(JourneyLeg(
         type="arrive",
